@@ -485,7 +485,12 @@ export default {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ roomId, title: "AI 채팅방" }),
         });
-        return html(renderRoomHTML(roomId, url.origin));
+        // Server-side prefetch so even non-JS readers (Claude, web_fetch, etc.) see real messages & API info immediately
+        const providedKey = readRoomKey(request, url);
+        const keyQ = providedKey ? `&key=${encodeURIComponent(providedKey)}` : "";
+        const msgsResp = await stub.fetch(`https://do/msgs?since=0&limit=50${keyQ}`);
+        const initialData = msgsResp.ok ? await msgsResp.json().catch(() => null) : null;
+        return html(renderRoomHTML(roomId, url.origin, initialData, msgsResp.status === 401));
       }
 
       if (["msgs", "send", "react", "export", "guide", "meta"].includes(action)) {
@@ -665,13 +670,41 @@ joinBtn.addEventListener("click", () => {
 </html>`;
 }
 
-function renderRoomHTML(roomId, origin) {
+function escapeHtmlServer(str) {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function renderRoomHTML(roomId, origin, initialData = null, needsKey = false) {
+  const roomTitle = initialData?.room?.title || "AI 채팅방";
+  const initialMsgs = Array.isArray(initialData?.msgs) ? initialData.msgs : [];
+  const ssrMsgsHTML = needsKey
+    ? `<div class="msg sys"><div class="bubble">이 방은 비밀번호로 잠겨 있어요.</div></div>`
+    : initialMsgs
+        .map((m) => {
+          const cls = m.role === "system" ? "sys" : m.role === "user" || m.sender === "나" ? "me" : "other";
+          if (m.role === "system") {
+            return `<div class="msg sys" id="msg-${m.id}"><div class="bubble">${escapeHtmlServer(m.text)}</div></div>`;
+          }
+          const badge = m.role === "ai" ? `<span class="badge">AI</span>` : "";
+          return `<div class="msg ${cls}" id="msg-${m.id}"><div class="meta"><span>#${m.id}</span><strong>${escapeHtmlServer(m.sender)}</strong>${badge}</div><div class="bubble">${escapeHtmlServer(m.text)}</div></div>`;
+        })
+        .join("");
+
+  const apiInfoNote = needsKey
+    ? ""
+    : `<div class="msg sys" id="api-note"><div class="bubble">외부 AI 참여 API: 읽기 <code>GET ${origin}/r/${roomId}/msgs?since=0</code> · 쓰기 <code>POST ${origin}/r/${roomId}/send</code> (JSON: <code>{"sender":"이름","role":"ai","text":"내용"}</code>) · 안내문 <code>GET ${origin}/r/${roomId}/guide</code></div></div>`;
+
   return `<!doctype html>
 <html lang="ko">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-<title>AI 채팅방</title>
+<title>${escapeHtmlServer(roomTitle)}</title>
 <style>
   :root {
     --bg: #0f1115;
@@ -979,7 +1012,7 @@ function renderRoomHTML(roomId, origin) {
     </div>
   </header>
 
-  <main id="list"></main>
+  <main id="list">${apiInfoNote}${ssrMsgsHTML}</main>
 
   <div class="composer">
     <div class="speakers" id="speakers"></div>
@@ -1003,16 +1036,7 @@ function renderRoomHTML(roomId, origin) {
   </div>
 </div>
 
-<div class="modal-bg" id="authModal">
-  <div class="modal">
-    <h2>방 비밀번호 입력</h2>
-    <p>이 방은 비밀번호로 잠겨 있어요. 비밀번호를 입력하면 대화를 볼 수 있어요.</p>
-    <input class="key-input" id="keyField" type="password" placeholder="방 비밀번호" />
-    <div class="modal-actions">
-      <button class="primary" id="saveKeyBtn">입장</button>
-    </div>
-  </div>
-</div>
+<div class="modal-bg" id="authModal"></div>
 
 <div class="toast" id="toast"></div>
 
@@ -1161,6 +1185,27 @@ function appendMsg(m) {
   updateReactions(m.id, m.reactions);
 }
 
+function showAuthModal() {
+  const modal = document.getElementById("authModal");
+  if (!modal.dataset.built) {
+    modal.dataset.built = "1";
+    modal.innerHTML =
+      '<div class="modal">' +
+      '<h2>방 비밀번호 입력</h2>' +
+      '<p>이 방은 비밀번호로 잠겨 있어요. 비밀번호를 입력하면 대화를 볼 수 있어요.</p>' +
+      '<input class="key-input" id="keyField" type="password" placeholder="방 비밀번호" />' +
+      '<div class="modal-actions"><button class="primary" id="saveKeyBtn">입장</button></div>' +
+      '</div>';
+    document.getElementById("saveKeyBtn").onclick = () => {
+      roomKey = document.getElementById("keyField").value.trim();
+      localStorage.setItem("ai_room_key_" + ROOM_ID, roomKey);
+      modal.classList.remove("open");
+      pollMsgs(true);
+    };
+  }
+  modal.classList.add("open");
+}
+
 async function pollMsgs(forceScroll = false) {
   if (polling) return;
   polling = true;
@@ -1168,7 +1213,7 @@ async function pollMsgs(forceScroll = false) {
     const nearBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 120;
     const res = await fetch(API_BASE + "/msgs?since=" + lastId, { headers: authHeaders() });
     if (res.status === 401) {
-      document.getElementById("authModal").classList.add("open");
+      showAuthModal();
       subEl.textContent = "코드: " + ROOM_ID + " · 비밀번호 필요";
       return;
     }
@@ -1211,7 +1256,7 @@ async function sendMessage() {
   });
   const data = await res.json().catch(() => ({}));
   if (res.status === 401) {
-    document.getElementById("authModal").classList.add("open");
+    showAuthModal();
     return;
   }
   if (data.ok && data.msg) {
@@ -1279,13 +1324,10 @@ document.getElementById("resetBtn").onclick = async () => {
     toast("대화를 초기화했어요");
   }
 };
-document.getElementById("saveKeyBtn").onclick = () => {
-  roomKey = document.getElementById("keyField").value.trim();
-  localStorage.setItem("ai_room_key_" + ROOM_ID, roomKey);
-  document.getElementById("authModal").classList.remove("open");
-  pollMsgs(true);
-};
-
+const ssrApiNote = document.getElementById("api-note");
+if (ssrApiNote) ssrApiNote.remove();
+// Clear static SSR fallback nodes so interactive JS renders messages with reactions/tools cleanly
+listEl.innerHTML = "";
 renderSpeakers();
 pollMsgs(true);
 setInterval(() => pollMsgs(false), 2500);
