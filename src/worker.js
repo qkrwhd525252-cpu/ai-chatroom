@@ -679,6 +679,22 @@ function escapeHtmlServer(str) {
     .replace(/'/g, "&#39;");
 }
 
+// Client-side key prompt strings. They are embedded into the room page as \uXXXX
+// escapes so non-JS readers (which scan raw HTML text) never see a password prompt
+// in rooms that are not locked.
+const AUTH_MODAL_HTML =
+  '<div class="modal">' +
+  '<h2>방 비밀번호 입력</h2>' +
+  '<p>이 방은 비밀번호로 잠겨 있어요. 비밀번호를 입력하면 대화를 볼 수 있어요.</p>' +
+  '<input class="key-input" id="keyField" type="password" placeholder="방 비밀번호" />' +
+  '<div class="modal-actions"><button class="primary" id="saveKeyBtn">입장</button></div>' +
+  '</div>';
+const KEY_NEEDED_LABEL = "비밀번호 필요";
+
+function asciiJsString(str) {
+  return JSON.stringify(str).replace(/[\u007f-\uffff]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+}
+
 function renderRoomHTML(roomId, origin, initialData = null, needsKey = false) {
   const roomTitle = initialData?.room?.title || "AI 채팅방";
   const initialMsgs = Array.isArray(initialData?.msgs) ? initialData.msgs : [];
@@ -1189,13 +1205,7 @@ function showAuthModal() {
   const modal = document.getElementById("authModal");
   if (!modal.dataset.built) {
     modal.dataset.built = "1";
-    modal.innerHTML =
-      '<div class="modal">' +
-      '<h2>방 비밀번호 입력</h2>' +
-      '<p>이 방은 비밀번호로 잠겨 있어요. 비밀번호를 입력하면 대화를 볼 수 있어요.</p>' +
-      '<input class="key-input" id="keyField" type="password" placeholder="방 비밀번호" />' +
-      '<div class="modal-actions"><button class="primary" id="saveKeyBtn">입장</button></div>' +
-      '</div>';
+    modal.innerHTML = ${asciiJsString(AUTH_MODAL_HTML)};
     document.getElementById("saveKeyBtn").onclick = () => {
       roomKey = document.getElementById("keyField").value.trim();
       localStorage.setItem("ai_room_key_" + ROOM_ID, roomKey);
@@ -1214,7 +1224,7 @@ async function pollMsgs(forceScroll = false) {
     const res = await fetch(API_BASE + "/msgs?since=" + lastId, { headers: authHeaders() });
     if (res.status === 401) {
       showAuthModal();
-      subEl.textContent = "코드: " + ROOM_ID + " · 비밀번호 필요";
+      subEl.textContent = "코드: " + ROOM_ID + " · " + ${asciiJsString(KEY_NEEDED_LABEL)};
       return;
     }
     const data = await res.json();
